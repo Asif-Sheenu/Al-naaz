@@ -1,6 +1,16 @@
 from django.db import transaction
+from rest_framework_simplejwt.token_blacklist.models import BlacklistedToken, OutstandingToken
 
 from ..models import User
+
+
+@transaction.atomic
+def save_password_and_revoke_refresh_tokens(user):
+    # Refresh rotation takes the same lock before revalidating the submitted token.
+    User.objects.select_for_update().only("pk").get(pk=user.pk)
+    user.save(update_fields=["password"])
+    for token_id in OutstandingToken.objects.filter(user_id=user.pk).values_list("pk", flat=True):
+        BlacklistedToken.objects.get_or_create(token_id=token_id)
 
 
 @transaction.atomic

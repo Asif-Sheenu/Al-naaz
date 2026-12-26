@@ -1,3 +1,4 @@
+from django.conf import settings
 from django.db import models
 from employees.models import Employee
 
@@ -63,6 +64,16 @@ class Salary(models.Model):
         max_length=20,
         choices=Status.choices,
         default=Status.PENDING
+    )
+
+    payment_account = models.ForeignKey(
+        "expenses.FinancialAccount", on_delete=models.PROTECT, null=True, blank=True,
+    )
+    paid_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.PROTECT, null=True, blank=True,
+    )
+    payment_transaction = models.OneToOneField(
+        "expenses.FinancialTransaction", on_delete=models.PROTECT, null=True, blank=True,
     )
 
     payment_date = models.DateField(

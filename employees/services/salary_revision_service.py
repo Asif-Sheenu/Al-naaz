@@ -3,7 +3,8 @@ from datetime import timedelta
 from django.db import transaction
 from django.utils import timezone
 
-from ..models import EmployeeSalaryHistory
+from ..models import Employee, EmployeeSalaryHistory
+from .salary_lookup_service import get_salary_for_date
 
 
 @transaction.atomic
@@ -19,6 +20,13 @@ def create_salary_revision(
     created_by,
 ):
     
+    branch_id = employee.branch_id
+    employee = Employee.objects.select_for_update().get(pk=employee.pk)
+    if employee.branch_id != branch_id:
+        raise ValueError("Employee branch changed. Reload and retry.")
+    if effective_from < employee.joining_date:
+        raise ValueError("Salary revision cannot precede the employee's joining date.")
+
     previous_salary = (
         EmployeeSalaryHistory.objects
         .filter(
@@ -75,10 +83,11 @@ def create_salary_revision(
     today = timezone.localdate()
 
     if effective_from <= today:
-        employee.salary_type = salary_type
-        employee.monthly_salary = monthly_salary
-        employee.daily_wage = daily_wage
-        employee.biweekly_salary = biweekly_salary
+        current = get_salary_for_date(employee, today)
+        employee.salary_type = current.salary_type
+        employee.monthly_salary = current.monthly_salary
+        employee.daily_wage = current.daily_wage
+        employee.biweekly_salary = current.biweekly_salary
 
         employee.save(
             update_fields=[

@@ -120,24 +120,20 @@ class EmployeeSerializer(serializers.ModelSerializer):
                     )
                 })
 
-        # Salary validation
+        if self.instance:
+            for field in ("salary_type", "monthly_salary", "daily_wage", "biweekly_salary"):
+                if field in attrs and attrs[field] != getattr(self.instance, field):
+                    raise serializers.ValidationError({
+                        field: "Use salary history to change salary configuration."
+                    })
+                attrs.pop(field, None)
+            return attrs
+
         validate_salary_data(
-            salary_type=attrs.get(
-                "salary_type",
-                self.instance.salary_type if self.instance else None
-            ),
-            monthly_salary=attrs.get(
-                "monthly_salary",
-                self.instance.monthly_salary if self.instance else None
-            ),
-            daily_wage=attrs.get(
-                "daily_wage",
-                self.instance.daily_wage if self.instance else None
-            ),
-            biweekly_salary=attrs.get(
-                "biweekly_salary",
-                self.instance.biweekly_salary if self.instance else None
-            ),
+            salary_type=attrs.get("salary_type", Employee.SalaryType.MONTHLY),
+            monthly_salary=attrs.get("monthly_salary"),
+            daily_wage=attrs.get("daily_wage"),
+            biweekly_salary=attrs.get("biweekly_salary"),
         )
 
         return attrs

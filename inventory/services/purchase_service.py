@@ -3,6 +3,7 @@ from decimal import Decimal
 from rest_framework.exceptions import ValidationError
 from django.db import transaction
 
+from .stock_service import notify_stock_transition
 from ..models import (
     Purchase,
     StockBalance,
@@ -191,6 +192,8 @@ def process_purchase(purchase):
             remarks=f"Purchase #{purchase.id}",
             created_by=purchase.created_by,
         )
+
+        notify_stock_transition(purchase.branch, item.product, balance_before, balance_after)
 
     delete_pattern(
         f"inventory:stock:branch:{purchase.branch_id}*"

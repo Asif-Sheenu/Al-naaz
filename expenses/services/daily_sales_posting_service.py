@@ -95,6 +95,7 @@ def post_daily_sales(
     ).first()
 
     upi_account = accounts.filter(
+        account_type=FinancialAccount.AccountType.UPI,
         account_purpose=FinancialAccount.AccountPurpose.UPI
     ).first()
 

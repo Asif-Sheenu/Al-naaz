@@ -19,6 +19,40 @@ def money(value):
     )
 
 
+def _monthly_amounts(history, working_days, unpaid_days):
+    if not history.monthly_salary or history.monthly_salary <= 0 or working_days <= 0:
+        raise ValueError("Monthly salary and working days must be positive.")
+    gross = money(history.monthly_salary)
+    return gross, money(gross / Decimal(working_days) * Decimal(unpaid_days))
+
+
+def _commitments(employee, month, year):
+    return Advance.objects.filter(
+        employee=employee, status=Advance.Status.APPROVED,
+        date__month=month, date__year=year, recovery_salary__isnull=True,
+    )
+
+
+def validate_advance_commitment(employee, advance):
+    """Caller holds the employee lock through approval or disbursement."""
+    day = advance.date
+    if not employee.is_active or day < employee.joining_date:
+        raise ValueError("Advance requires an active employee and a date on or after joining.")
+    if Salary.objects.filter(employee=employee, month=day.month, year=day.year).exists():
+        raise ValueError("Payroll already generated for this advance period.")
+    history = get_salary_for_date(employee, day.replace(day=monthrange(day.year, day.month)[1]))
+    if not history:
+        raise ValueError("No salary history for this advance period.")
+    if history.salary_type != Employee.SalaryType.MONTHLY:
+        raise ValueError("Advance eligibility for daily and biweekly employees is not yet confirmed.")
+    attendance = calculate_attendance(employee, day.month, day.year)
+    gross, deduction = _monthly_amounts(history, attendance["working_days"], attendance["unpaid_days"])
+    other = _commitments(employee, day.month, day.year).exclude(pk=advance.pk)
+    committed = other.aggregate(total=models.Sum("amount"))["total"] or Decimal("0")
+    if committed + advance.amount > gross - deduction:
+        raise ValueError("Cumulative advances exceed recoverable monthly salary.")
+
+
 @transaction.atomic
 def generate_salary(employee, month, year):
     """
@@ -31,13 +65,17 @@ def generate_salary(employee, month, year):
     - Existing PAID salary cannot be regenerated.
     - Required salary configuration must exist.
     - Monthly salary requires working_days > 0.
-    - Approved advances for the payroll month are deducted.
+    - Only disbursed advances for the payroll month are deducted.
     """
 
     # --------------------------------------------------
     # 1. Basic validation
     # --------------------------------------------------
 
+    branch_id = employee.branch_id
+    employee = Employee.objects.select_for_update().get(pk=employee.pk)
+    if employee.branch_id != branch_id:
+        raise ValueError("Employee branch changed. Reload and retry.")
     if not employee.is_active:
         raise ValueError(
             f"Employee '{employee.name}' is inactive."
@@ -48,7 +86,7 @@ def generate_salary(employee, month, year):
             "Invalid payroll month."
         )
 
-    if not year or year < 2000:
+    if not year or not 2000 <= year <= 9999:
         raise ValueError(
             "Invalid payroll year."
         )
@@ -56,6 +94,9 @@ def generate_salary(employee, month, year):
     # --------------------------------------------------
     # 2. Prevent regeneration
     # --------------------------------------------------
+
+    if (year, month) < (employee.joining_date.year, employee.joining_date.month):
+        raise ValueError("Payroll month cannot precede the employee's joining month.")
 
     existing_salary = Salary.objects.filter(
         employee=employee,
@@ -161,39 +202,8 @@ def generate_salary(employee, month, year):
 
     if salary_type == Employee.SalaryType.MONTHLY:
 
-        if not salary_history.monthly_salary:
-            raise ValueError(
-                f"Monthly salary is not configured for "
-                f"{employee.name}."
-            )
-
-        if salary_history.monthly_salary <= Decimal("0.00"):
-            raise ValueError(
-                f"Monthly salary must be greater than zero "
-                f"for {employee.name}."
-            )
-
-        if working_days <= 0:
-            raise ValueError(
-                f"Cannot generate monthly salary for "
-                f"{employee.name}: working days are zero."
-            )
-
-        monthly_salary = money(
-            salary_history.monthly_salary
-        )
-
-        gross_salary = monthly_salary
-
-        # Daily rate based on working days
-        daily_rate = (
-            monthly_salary
-            / Decimal(working_days)
-        )
-
-        attendance_deduction = money(
-            daily_rate
-            * Decimal(unpaid_days)
+        gross_salary, attendance_deduction = _monthly_amounts(
+            salary_history, working_days, unpaid_days,
         )
 
     # -----------------------------------------------
@@ -277,28 +287,19 @@ def generate_salary(employee, month, year):
         )
 
     # --------------------------------------------------
-    # 7. Approved advance deduction
-    # --------------------------------------------------
+    # 7. Reserve each disbursed advance for exactly one payroll.
+    advances = list(_commitments(employee, month, year).select_for_update().order_by("pk"))
+    unresolved = [
+        str(item.pk) for item in advances
+        if item.disbursement_status != Advance.DisbursementStatus.DISBURSED
+        or not item.disbursement_transaction_id
+    ]
+    if unresolved:
+        raise ValueError("Unresolved approved advances (undisbursed or unverified): " + ", ".join(unresolved))
+    if advances and salary_type != Employee.SalaryType.MONTHLY:
+        raise ValueError("Advance eligibility for daily and biweekly employees is not yet confirmed.")
+    advance_total = money(sum(item.amount for item in advances))
 
-    advance_total = (
-        Advance.objects
-        .filter(
-            employee=employee,
-            status=Advance.Status.APPROVED,
-            date__month=month,
-            date__year=year,
-        )
-        .aggregate(
-            total=models.Sum("amount")
-        )["total"]
-        or Decimal("0.00")
-    )
-
-    advance_total = money(
-        advance_total
-    )
-
-    # --------------------------------------------------
     # 8. Other deductions
     # --------------------------------------------------
 
@@ -319,7 +320,7 @@ def generate_salary(employee, month, year):
 
     # Salary cannot be negative
     if net_salary < Decimal("0.00"):
-        net_salary = Decimal("0.00")
+        raise ValueError("Deductions exceed recoverable salary. Payroll was not generated.")
 
     net_salary = money(
         net_salary
@@ -348,4 +349,6 @@ def generate_salary(employee, month, year):
         net_salary=net_salary,
     )
 
+    if advances:
+        Advance.objects.filter(pk__in=[a.pk for a in advances]).update(recovery_salary=salary)
     return salary

@@ -44,6 +44,29 @@ class Advance(models.Model):
     default=Status.PENDING
     )
     
+    class DisbursementStatus(models.TextChoices):
+        NOT_DISBURSED = "NOT_DISBURSED", "Not disbursed"
+        DISBURSED = "DISBURSED", "Disbursed"
+
+    disbursement_status = models.CharField(
+        max_length=20, choices=DisbursementStatus.choices, null=True,
+        default=DisbursementStatus.NOT_DISBURSED,
+    )
+    disbursed_at = models.DateTimeField(null=True, blank=True)
+    disbursed_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.PROTECT, null=True, blank=True,
+    )
+    payment_account = models.ForeignKey(
+        "expenses.FinancialAccount", on_delete=models.PROTECT, null=True, blank=True,
+    )
+    disbursement_transaction = models.OneToOneField(
+        "expenses.FinancialTransaction", on_delete=models.PROTECT, null=True, blank=True,
+    )
+    recovery_salary = models.ForeignKey(
+        "salary.Salary", related_name="recovered_advances", on_delete=models.PROTECT,
+        null=True, blank=True,
+    )
+
     requested_by = models.ForeignKey(
     settings.AUTH_USER_MODEL,
     on_delete=models.SET_NULL,

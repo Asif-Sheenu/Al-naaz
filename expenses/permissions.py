@@ -5,6 +5,16 @@ from organization.services.access_service import (
 )
 
 
+def visible_transactions(queryset, user):
+    """Apply payroll confidentiality to an already branch-scoped detail query."""
+    if user and user.is_authenticated:
+        if user.is_superuser or user.role == "ADMIN":
+            return queryset
+        if user.role == "MANAGER":
+            return queryset.filter(branch__in=get_accessible_branches(user))
+    return queryset.exclude(transaction_type__in=("SALARY_PAYMENT", "ADVANCE_DISBURSEMENT"))
+
+
 class FinanceBranchPermission(BasePermission):
     """
     Base permission for finance operations.

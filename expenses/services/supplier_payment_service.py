@@ -100,7 +100,7 @@ def create_supplier_payment(
     # 1. Lock the payable to prevent concurrent overpayments
     payable = (
         SupplierPayable.objects
-        .select_for_update()
+        .select_for_update(of=("self",))
         .select_related(
             "supplier",
             "purchase",
@@ -118,7 +118,7 @@ def create_supplier_payment(
     # 2. Lock and validate the payment account
     payment_account = (
         FinancialAccount.objects
-        .select_for_update()
+        .select_for_update(no_key=True)
         .get(pk=payment_account.pk)
     )
 

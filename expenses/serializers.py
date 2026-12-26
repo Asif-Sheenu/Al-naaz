@@ -25,6 +25,14 @@ from expenses.models import SupplierPayment
 
 class FinancialAccountSerializer(serializers.ModelSerializer):
 
+    def get_fields(self):
+        fields = super().get_fields()
+        if self.instance is None:
+            for name in ("account_purpose", "opening_balance", "opening_balance_date"):
+                fields[name].required = True
+            fields["opening_balance_date"].allow_null = False
+        return fields
+
     branch_name = serializers.CharField(
         source="branch.name",
         read_only=True,
@@ -879,11 +887,14 @@ class ReceivableSerializer(serializers.ModelSerializer):
 
 class DeliveryPartnerSerializer(serializers.ModelSerializer):
 
+    branch_name = serializers.CharField(source="branch.name", read_only=True)
+
     class Meta:
         model = DeliveryPartner
         fields = [
             "id",
             "branch",
+            "branch_name",
             "name",
             "is_active",
             "created_by",
@@ -1004,6 +1015,17 @@ class ChangeCommissionRateSerializer(serializers.Serializer):
 
 
 class ExpenseAdjustmentSerializer(serializers.ModelSerializer):
+
+    def get_fields(self):
+        fields = super().get_fields()
+        request = self.context.get("request")
+        user = getattr(request, "user", None)
+        if user and user.is_authenticated and (user.is_superuser or user.role == "ADMIN"):
+            return fields
+        branches = get_accessible_branches(user) if user else Branch.objects.none()
+        for name in ("expense", "new_payment_account"):
+            fields[name].queryset = fields[name].queryset.filter(branch__in=branches)
+        return fields
 
     rejected_by = serializers.PrimaryKeyRelatedField(
     read_only=True

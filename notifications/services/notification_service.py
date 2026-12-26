@@ -1,4 +1,6 @@
 from django.contrib.auth import get_user_model
+from django.db import transaction
+from django.db.models import Q
 
 from notifications.models import Notification
 
@@ -44,6 +46,21 @@ def _create_notifications(
     return notifications
 
 
+def notify_admins_on_commit(*, notification_type, title, message, module, object_id, requester_id=None):
+    """Resolve active recipients after commit, including an optional original requester."""
+    def deliver():
+        audience = Q(role="ADMIN") | Q(is_superuser=True)
+        if requester_id is not None:
+            audience |= Q(pk=requester_id)
+        _create_notifications(
+            recipients=User.objects.filter(audience, is_active=True),
+            notification_type=notification_type, title=title, message=message,
+            module=module, object_id=object_id,
+        )
+
+    transaction.on_commit(deliver, robust=True)
+
+
 def notify_admins_and_managers(
     *,
     notification_type,
@@ -57,8 +74,8 @@ def notify_admins_and_managers(
     Notify active admins and managers.
 
     Admins receive notifications across branches.
-    When a branch is provided, managers must be assigned
-    to that branch.
+    For a branch or list of branch IDs, managers need an active
+    assignment in that scope. An empty list matches no managers.
     """
     admins = User.objects.filter(
         role="ADMIN",
@@ -72,8 +89,9 @@ def notify_admins_and_managers(
 
     if branch is not None:
         managers = managers.filter(
-            branches=branch,
-        )
+            branches__in=branch if isinstance(branch, list) else [branch],
+            branches__is_active=True,
+        ).distinct()
 
     recipients = list(admins) + list(managers)
 
@@ -112,6 +130,7 @@ def notify_clearance_approvers(
             role="MANAGER",
             is_active=True,
             branches=branch,
+            branches__is_active=True,
         )
 
     elif approval_stage == "ADMIN":

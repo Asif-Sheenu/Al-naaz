@@ -2,6 +2,8 @@ import logging
 
 from django.db import transaction
 from django.utils import timezone
+from rest_framework.exceptions import PermissionDenied
+from organization.services.access_service import get_accessible_branches
 
 from expenses.models import (
     Expense,
@@ -31,7 +33,12 @@ def _notify_adjustment_requested(
     new_amount,
     reason,
 ):
+    # A direct update may already have been approved in the same transaction.
     try:
+        if not ExpenseAdjustment.objects.filter(
+            pk=adjustment_id, status=ExpenseAdjustment.Status.PENDING
+        ).exists():
+            return
         notify_admins_and_managers(
             notification_type="APPROVAL",
             title="Expense Adjustment Requested",
@@ -123,6 +130,12 @@ def request_expense_adjustment(
     # 1. Validate expense
     if not expense:
         raise ValueError("Expense does not exist.")
+
+    if not (requested_by.is_superuser or requested_by.role == "ADMIN"):
+        required = {expense.branch_id, new_payment_account.branch_id}
+        accessible = get_accessible_branches(requested_by).filter(pk__in=required)
+        if accessible.count() != len(required):
+            raise PermissionDenied("You do not have access to this branch.")
 
     # 2. Validate new amount
     if new_amount <= 0:

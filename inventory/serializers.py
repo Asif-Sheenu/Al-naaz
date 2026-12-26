@@ -537,6 +537,9 @@ class PurchaseSerializer(serializers.ModelSerializer):
             created_by=user,
         )
 
+        if initial_payment:
+            purchase.refresh_from_db(fields=["payment_status"])
+
         return purchase
 
 

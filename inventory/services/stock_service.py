@@ -1,11 +1,40 @@
 from ..models import Product, StockBalance, StockLedger
 
-from core.cache.keys import inventory_stock
-from core.cache.service import get as cache_get
-from core.cache.service import set as cache_set
-from core.cache.constants import (
-    INVENTORY_STOCK_CACHE_TIMEOUT,
-)
+from organization.models import Branch
+from notifications.services.notification_service import notify_admins_on_commit
+
+
+def _stock_status(quantity, minimum):
+    if quantity <= 0:
+        return "OUT_OF_STOCK"
+    return "LOW_STOCK" if quantity <= minimum else "GOOD"
+
+
+def notify_stock_transition(branch, product, before, after):
+    """Use the movement's locked balance snapshot, never a later stock read."""
+    if not branch.is_active or not product.is_active:
+        return
+    minimum = product.minimum_stock
+    status = _stock_status(after, minimum)
+    if status == "GOOD" or status == _stock_status(before, minimum):
+        return
+
+    if status == "LOW_STOCK":
+        title = "Low Stock Alert"
+        message = (
+            f"{product.name} stock at {branch.name} branch is low. "
+            f"Available: {after:.2f} {product.unit}. Minimum stock: {minimum:.2f} {product.unit}."
+        )
+    else:
+        title = "Out of Stock Alert"
+        message = (
+            f"{product.name} is out of stock at {branch.name} branch. "
+            f"Available: {after:.2f} {product.unit}."
+        )
+    notify_admins_on_commit(
+        notification_type="ALERT", title=title, message=message,
+        module="INVENTORY", object_id=product.pk,
+    )
 
 
 def get_live_stock(params=None):
@@ -15,26 +44,6 @@ def get_live_stock(params=None):
     category = params.get("category")
     status = params.get("status")
     branch = params.get("branch")
-
-    # ------------------------------------------------------------
-    # CACHE
-    # ------------------------------------------------------------
-
-    cache_key = inventory_stock(
-        branch_id=branch,
-        search=search,
-        category=category,
-        status=status,
-    )
-
-    cached_data = cache_get(cache_key)
-
-    if cached_data is not None:
-        return cached_data
-
-    # ------------------------------------------------------------
-    # PRODUCTS
-    # ------------------------------------------------------------
 
     products = (
         Product.objects
@@ -58,7 +67,11 @@ def get_live_stock(params=None):
 
     stock_balances = StockBalance.objects.all()
 
-    if branch:
+    if isinstance(branch, list):
+        if not branch:
+            return []
+        stock_balances = stock_balances.filter(branch_id__in=branch)
+    elif branch:
         stock_balances = stock_balances.filter(
             branch_id=branch
         )
@@ -89,14 +102,7 @@ def get_live_stock(params=None):
             0,
         )
 
-        if current_stock <= 0:
-            stock_status = "OUT_OF_STOCK"
-
-        elif current_stock <= product.minimum_stock:
-            stock_status = "LOW_STOCK"
-
-        else:
-            stock_status = "GOOD"
+        stock_status = _stock_status(current_stock, product.minimum_stock)
 
         if status and status.upper() != stock_status:
             continue
@@ -109,16 +115,6 @@ def get_live_stock(params=None):
             "minimum_stock": product.minimum_stock,
             "status": stock_status,
         })
-
-    # ------------------------------------------------------------
-    # STORE IN CACHE
-    # ------------------------------------------------------------
-
-    cache_set(
-        cache_key,
-        stock_data,
-        INVENTORY_STOCK_CACHE_TIMEOUT,
-    )
 
     return stock_data
 
@@ -194,54 +190,17 @@ def get_low_stock(params=None):
 
     stock_lookup = {}
 
-    branches = {}
-
     for balance in stock_balances:
-        key = (
-            balance.branch_id,
-            balance.product_id,
-        )
+        stock_lookup[(balance.branch_id, balance.product_id)] = balance.quantity
 
-        stock_lookup[key] = balance.quantity
-        branches[balance.branch_id] = balance.branch
-
-    # ------------------------------------------------------------
-    # DETERMINE BRANCHES TO CHECK
-    # ------------------------------------------------------------
-
+    # A branch may have no balances, including after product filters.
+    branches = Branch.objects.filter(is_active=True)
     if branch:
-        branch_ids = [int(branch)]
-    else:
-        branch_ids = list(
-            StockBalance.objects
-            .values_list("branch_id", flat=True)
-            .distinct()
-        )
-
-        # Include branches represented by existing stock balances.
-        for branch_id in branch_ids:
-            if branch_id not in branches:
-                from organization.models import Branch
-
-                branch_obj = Branch.objects.filter(
-                    id=branch_id
-                ).first()
-
-                if branch_obj:
-                    branches[branch_id] = branch_obj
-
-    # ------------------------------------------------------------
-    # BUILD LOW-STOCK RESPONSE
-    # ------------------------------------------------------------
+        branches = branches.filter(pk=branch)
 
     stock_data = []
-
-    for branch_id in branch_ids:
-        branch_obj = branches.get(branch_id)
-
-        if not branch_obj:
-            continue
-
+    for branch_obj in branches:
+        branch_id = branch_obj.pk
         for product in products:
             current_stock = stock_lookup.get(
                 (branch_id, product.id),
@@ -292,7 +251,9 @@ def get_stock_ledger(params=None):
         )
     )
 
-    if branch:
+    if isinstance(branch, list):
+        queryset = queryset.filter(branch_id__in=branch)
+    elif branch:
         queryset = queryset.filter(
             branch_id=branch
         )

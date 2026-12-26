@@ -268,6 +268,9 @@ class FinancialTransaction(models.Model):
             "Supplier Payment",
         )
 
+        SALARY_PAYMENT = "SALARY_PAYMENT", "Salary Payment"
+        ADVANCE_DISBURSEMENT = "ADVANCE_DISBURSEMENT", "Advance Disbursement"
+
         ASSET_PURCHASE = (
             "ASSET_PURCHASE",
             "Asset Purchase",
@@ -390,6 +393,11 @@ class FinancialTransaction(models.Model):
                 fields=["idempotency_key"],
                 condition=models.Q(idempotency_key__isnull=False),
                 name="unique_fin_tx_idempotency_key",
+            ),
+            models.UniqueConstraint(
+                fields=["transaction_type", "reference"],
+                condition=models.Q(transaction_type__in=["SALARY_PAYMENT", "ADVANCE_DISBURSEMENT"]),
+                name="unique_payroll_posting",
             ),
             ]
     def __str__(self):

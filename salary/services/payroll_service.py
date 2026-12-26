@@ -57,7 +57,7 @@ def generate_all_salaries(
     generated = []
     skipped = []
 
-    for employee in employees:
+    for employee in employees.select_for_update().order_by("pk"):
 
         try:
 

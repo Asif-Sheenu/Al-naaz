@@ -3,6 +3,7 @@ from decimal import Decimal
 from django.db import IntegrityError, transaction
 from rest_framework.exceptions import ValidationError
 
+from .stock_service import notify_stock_transition
 from ..models import (
     StockAdjustment,
     StockBalance,
@@ -186,6 +187,8 @@ def process_stock_adjustment(
         remarks=adjustment.reason.strip(),
         created_by=adjustment.created_by,
     )
+
+    notify_stock_transition(adjustment.branch, adjustment.product, balance_before, balance_after)
 
     return {
         "adjustment": adjustment,

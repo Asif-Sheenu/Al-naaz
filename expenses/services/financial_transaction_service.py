@@ -2,7 +2,10 @@ from decimal import Decimal
 
 from django.db import transaction
 
-from expenses.models import FinancialTransaction
+from rest_framework.exceptions import ValidationError
+
+from expenses.models import FinancialAccount, FinancialTransaction
+from .financial_account_service import get_account_balance
 
 
 @transaction.atomic
@@ -24,6 +27,12 @@ def create_financial_transaction(
             "Transaction amount must be greater than zero."
         )
 
+    # Serialize competing debits on the same account before reading the ledger.
+    if direction == FinancialTransaction.Direction.OUT:
+        account = FinancialAccount.objects.select_for_update(no_key=True).get(pk=account.pk)
+        if get_account_balance(account) < amount:
+            raise ValidationError({"payment_account": "Insufficient available funds."})
+
     # 2. Branch validation
     if account.branch_id != branch.id:
         raise ValueError(
@@ -38,6 +47,8 @@ def create_financial_transaction(
 
     # 4. Transaction type / direction validation
     valid_directions = {
+        FinancialTransaction.TransactionType.SALARY_PAYMENT: FinancialTransaction.Direction.OUT,
+        FinancialTransaction.TransactionType.ADVANCE_DISBURSEMENT: FinancialTransaction.Direction.OUT,
         FinancialTransaction.TransactionType.OPENING_BALANCE:
             FinancialTransaction.Direction.IN,
 

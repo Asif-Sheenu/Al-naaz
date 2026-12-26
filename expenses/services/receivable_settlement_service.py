@@ -75,7 +75,7 @@ def settle_receivable(
     # 1. Lock the receivable
     receivable = (
         Receivable.objects
-        .select_for_update()
+        .select_for_update(of=("self",))
         .select_related(
             "branch",
             "receivable_account",
@@ -133,17 +133,14 @@ def settle_receivable(
         )
 
     # 5. Lock financial accounts
-    receivable_account = (
-        FinancialAccount.objects
-        .select_for_update()
-        .get(pk=receivable.receivable_account_id)
-    )
-
-    destination_account = (
-        FinancialAccount.objects
-        .select_for_update()
-        .get(pk=destination_account.pk)
-    )
+    accounts = {
+        account.pk: account for account in FinancialAccount.objects
+        .select_for_update(no_key=True)
+        .filter(pk__in=[receivable.receivable_account_id, destination_account.pk])
+        .order_by("pk")
+    }
+    receivable_account = accounts[receivable.receivable_account_id]
+    destination_account = accounts[destination_account.pk]
 
     # 6. Create settlement group
     settlement_group_id = uuid4()

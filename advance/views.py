@@ -1,4 +1,13 @@
 from django.db import transaction
+from rest_framework.exceptions import ValidationError
+from inventory.services.idempotency_service import (
+    IdempotencyConflict, complete_idempotent_operation, start_idempotent_operation,
+)
+from salary.services.generate_salary import validate_advance_commitment
+from salary.services.payment_service import disburse_advance
+from users.permissions import IsAdmin
+from .serializers import DisbursementSerializer, DisbursementResponseSerializer
+from employees.models import Employee
 from django.utils import timezone
 from users.permissions import (
     IsAdminOrManager,
@@ -9,13 +18,14 @@ from notifications.services.notification_service import (
     notify_admins_and_managers,
     notify_user,
 )
+from common.validators.hr_queries import validate_hr_query
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
 from rest_framework.response import Response
 from organization.services.access_service import (
     get_accessible_branches,
 )
-from drf_spectacular.utils import extend_schema
+from drf_spectacular.utils import extend_schema, extend_schema_view, OpenApiParameter, OpenApiTypes
 from .models import Advance
 from .serializers import AdvanceSerializer
 from .pagination import StandardPagination
@@ -23,6 +33,11 @@ from django.shortcuts import get_object_or_404
 from notifications.services.audit_service import log_activity
 
 
+@extend_schema_view(list=extend_schema(parameters=[
+    OpenApiParameter("branch", int),
+    OpenApiParameter("start_date", OpenApiTypes.DATE),
+    OpenApiParameter("end_date", OpenApiTypes.DATE),
+]))
 class AdvanceViewSet(viewsets.ModelViewSet):
 
     serializer_class = AdvanceSerializer
@@ -37,6 +52,29 @@ class AdvanceViewSet(viewsets.ModelViewSet):
         "options",
     ]
 
+    def _lock_advance(self, pk):
+        # Lock employee first, as in disbursement and payroll generation.
+        advance = get_object_or_404(Advance, pk=pk)
+        employee = Employee.objects.select_for_update().get(pk=advance.employee_id)
+        advance = Advance.objects.select_for_update().get(pk=pk)
+        advance.employee = employee
+        return advance
+
+    @extend_schema(request=DisbursementSerializer, responses=DisbursementResponseSerializer)
+    @action(detail=True, methods=["post"], permission_classes=[IsAdmin])
+    def disburse(self, request, pk=None):
+        advance = self.get_object()
+        data = DisbursementSerializer(data=request.data)
+        data.is_valid(raise_exception=True)
+        try:
+            advance = disburse_advance(advance, user=request.user, **data.validated_data)
+        except ValueError as exc:
+            raise ValidationError({"message": str(exc)}) from exc
+        return Response({
+            "message": "Advance disbursed successfully.",
+            "advance": self.get_serializer(advance).data,
+        })
+
     def user_can_access_advance(self, user, advance):
 
         if user.is_superuser or user.role == "ADMIN":
@@ -47,6 +85,9 @@ class AdvanceViewSet(viewsets.ModelViewSet):
         ).exists()
 
     def get_queryset(self):
+        validate_hr_query(
+            self.request.query_params, "employee", "month", "year", "start_date", "end_date", statuses=Advance.Status.values
+        )
         user = self.request.user
 
         queryset = (
@@ -75,6 +116,13 @@ class AdvanceViewSet(viewsets.ModelViewSet):
             )
 
         # Existing filters
+        if self.action == "list" and "branch" in self.request.query_params:
+            branch = self.request.query_params["branch"]
+            validate_hr_query(self.request.query_params, "branch")
+            if not branch.isdecimal():
+                raise ValidationError({"branch": "Invalid filter value."})
+            queryset = queryset.filter(employee__branch_id=branch)
+
         employee = self.request.query_params.get("employee")
         month = self.request.query_params.get("month")
         year = self.request.query_params.get("year")
@@ -98,10 +146,11 @@ class AdvanceViewSet(viewsets.ModelViewSet):
                 date__year=year
             )
 
-        if start_date and end_date:
-            queryset = queryset.filter(
-                date__range=[start_date, end_date]
-            )
+        if self.action == "list" or (start_date and end_date):
+            if start_date:
+                queryset = queryset.filter(date__gte=start_date)
+            if end_date:
+                queryset = queryset.filter(date__lte=end_date)
 
         if search:
             queryset = queryset.filter(
@@ -121,11 +170,29 @@ class AdvanceViewSet(viewsets.ModelViewSet):
     # --------------------------------------------------
 
     @transaction.atomic
+    def create(self, request, *args, **kwargs):
+        if "Idempotency-Key" not in request.headers:
+            return super().create(request, *args, **kwargs)
+        record, created = start_idempotent_operation(request=request, operation="advance.create")
+        if not created:
+            advance = self.get_queryset().filter(pk=record.resource_id).first()
+            if not advance:
+                raise IdempotencyConflict("The original advance is unavailable.")
+            return Response(self.get_serializer(advance).data, status=record.response_status_code)
+        response = super().create(request, *args, **kwargs)
+        complete_idempotent_operation(
+            record=record, resource_type="Advance", resource_id=response.data["id"],
+            response_status_code=response.status_code,
+        )
+        return response
+
+    @transaction.atomic
     def perform_create(self, serializer):
 
-        advance = serializer.save(
-            requested_by=self.request.user
-        )
+        employee = serializer.validated_data["employee"]
+        employee = Employee.objects.select_for_update().get(pk=employee.pk)
+        serializer.validate_employee(employee)
+        advance = serializer.save(employee=employee, requested_by=self.request.user)
 
         log_activity(
             user=self.request.user,
@@ -174,12 +241,7 @@ class AdvanceViewSet(viewsets.ModelViewSet):
     @transaction.atomic
     def approve(self, request, pk=None):
 
-        advance = get_object_or_404(
-            Advance.objects
-            .select_for_update()
-            .select_related("employee", "employee__branch"),
-            pk=pk,
-        )
+        advance = self._lock_advance(pk)
 
         if not self.user_can_access_advance(
             request.user,
@@ -204,6 +266,11 @@ class AdvanceViewSet(viewsets.ModelViewSet):
                 },
                 status=status.HTTP_400_BAD_REQUEST,
             )
+        try:
+            validate_advance_commitment(advance.employee, advance)
+        except ValueError as exc:
+            raise ValidationError({"message": str(exc)}) from exc
+
         advance.status = Advance.Status.APPROVED
         advance.approved_by = request.user
         advance.approved_at = timezone.now()
@@ -273,15 +340,7 @@ class AdvanceViewSet(viewsets.ModelViewSet):
     @transaction.atomic
     def reject(self, request, pk=None):
 
-        advance = get_object_or_404(
-            Advance.objects
-            .select_for_update()
-            .select_related(
-                "employee",
-                "employee__branch",
-            ),
-            pk=pk,
-        )
+        advance = self._lock_advance(pk)
 
         if not self.user_can_access_advance(
             request.user,

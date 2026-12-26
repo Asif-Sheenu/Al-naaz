@@ -1,10 +1,15 @@
 from datetime import date, timedelta
 from decimal import Decimal
 
-from django.db.models import Sum
+from django.db.models import CharField, F, Q, Sum, Value
+from django.db.models.functions import Concat
 from django.utils import timezone
 
+from salary.models import Salary
+
+from expenses.permissions import visible_transactions
 from expenses.models import (
+    ExpenseAdjustment,
     FinancialAccount,
     FinancialTransaction,
     Receivable,
@@ -54,7 +59,36 @@ def money(value):
     return value if value is not None else ZERO
 
 
-def get_finance_dashboard(*, branches, period="month"):
+def payroll_expenses(branch_ids):
+    # Match salary API branch attribution. Advances settle pay, and other
+    # deductions have no approved wage-reduction classification yet.
+    return Salary.objects.filter(
+        employee__branch_id__in=branch_ids,
+        status__in=(Salary.Status.PENDING, Salary.Status.PAID),
+    ).order_by().annotate(earned=F("gross_salary") - F("attendance_deduction"))
+
+
+def _expense_adjustments(transactions, branch_ids):
+    # Match only the three reference forms posted by approved expense corrections.
+    approved = ExpenseAdjustment.objects.filter(
+        expense__branch_id__in=branch_ids, status=ExpenseAdjustment.Status.APPROVED,
+    ).order_by()
+
+    def references(suffix):
+        return approved.values_list(Concat(
+            "expense__branch_id", Value(":EXPENSE-"), "expense_id", Value("-ADJUSTMENT-"), "id",
+            Value(suffix), output_field=CharField(),
+        ), flat=True)
+
+    return transactions.annotate(
+        posting_key=Concat("branch_id", Value(":"), "reference", output_field=CharField()),
+    ).filter(
+        transaction_type=FinancialTransaction.TransactionType.ADJUSTMENT,
+        posting_key__in=references("").union(references("-REVERSE"), references("-APPLY"), all=True),
+    )
+
+
+def get_finance_dashboard(*, branches, period="month", user=None):
     """
     Generate the complete Finance Overview dashboard response.
 
@@ -223,12 +257,27 @@ def get_finance_dashboard(*, branches, period="month"):
         ).aggregate(total=Sum("amount"))["total"]
     )
 
+    adjustments = _expense_adjustments(period_transactions, branch_ids).aggregate(
+        debits=Sum("amount", filter=Q(direction="OUT")),
+        credits=Sum("amount", filter=Q(direction="IN")),
+    )
+    expenses += money(adjustments["debits"]) - money(adjustments["credits"])
+
+    # Payroll has a month, not a posting day. Avoid inventing a daily allocation.
+    if period in ("month", "year", "all"):
+        payroll = payroll_expenses(branch_ids).filter(
+            Q(year__lt=end_date.year) | Q(year=end_date.year, month__lte=end_date.month)
+        )
+        if start_date:
+            payroll = payroll.filter(year=start_date.year, month__gte=start_date.month)
+        expenses += money(payroll.aggregate(total=Sum("earned"))["total"])
+
     # --------------------------------------------------
     # 5. Recent transactions
     # --------------------------------------------------
 
     recent = (
-        transactions
+        visible_transactions(transactions, user)
         .select_related("account", "branch")
         .order_by("-transaction_date", "-id")[:10]
     )

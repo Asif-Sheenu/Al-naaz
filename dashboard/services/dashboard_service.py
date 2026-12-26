@@ -18,6 +18,7 @@ from expenses.models import (
 )
 from inventory.models import Product, StockBalance
 from expenses.services.financial_account_service import get_account_balance
+from expenses.services.finance_dashboard_service import payroll_expenses
 from datetime import date
 from django.db.models.functions import ExtractMonth
 
@@ -89,7 +90,19 @@ def get_dashboard_data(
         expense_date__range=(start_date, end_date),
     )
 
-    total_expenses = money(
+    payroll_by_branch = {}
+    payroll_by_month = {}
+    payroll = payroll_expenses(branch_ids).filter(year=year).values(
+        "month", "employee__branch_id"
+    ).annotate(total=Sum("earned"))
+    for row in payroll:
+        period = row["month"]
+        payroll_by_month[period] = payroll_by_month.get(period, 0) + row["total"]
+        if period == month:
+            payroll_by_branch[row["employee__branch_id"]] = row["total"]
+
+    monthly_payroll = payroll_by_month.get(month, Decimal("0.00"))
+    total_expenses = monthly_payroll + money(
         expenses.aggregate(total=Sum("amount"))["total"]
     )
 
@@ -249,6 +262,10 @@ def get_dashboard_data(
         }
         for row in expense_breakdown
     ]
+    if monthly_payroll:
+        # Zero is reserved for payroll, which has no ExpenseCategory record.
+        expense_breakdown.append({"category_id": 0, "category": "Payroll", "amount": monthly_payroll})
+        expense_breakdown.sort(key=lambda row: row["amount"], reverse=True)
 
     # --------------------------------------------------
     # BRANCH PERFORMANCE
@@ -265,7 +282,7 @@ def get_dashboard_data(
             )["total"]
         )
 
-        branch_expenses = money(
+        branch_expenses = payroll_by_branch.get(branch.id, 0) + money(
             expenses.filter(
                 branch_id=branch.id
             ).aggregate(
@@ -340,7 +357,7 @@ def get_dashboard_data(
                     "revenue": revenue_by_month.get(
                         month_number, Decimal("0.00")
                     ),
-                    "expenses": expenses_by_month.get(
+                    "expenses": payroll_by_month.get(month_number, 0) + expenses_by_month.get(
                         month_number, Decimal("0.00")
                     ),
                 }

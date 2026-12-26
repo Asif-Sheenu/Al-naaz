@@ -2,6 +2,7 @@ from django.db import transaction
 from drf_spectacular.utils import extend_schema, OpenApiParameter, OpenApiTypes
 from rest_framework import viewsets, mixins,status
 from rest_framework.views import APIView
+from rest_framework.exceptions import ValidationError
 from rest_framework.response import Response
 from .models import ProductCategory
 from .serializers import ProductCategorySerializer
@@ -94,7 +95,7 @@ def send_inventory_notification(
         )
 class SupplierViewSet(viewsets.ModelViewSet):
 
-    queryset = Supplier.objects.all()
+    queryset = Supplier.objects.order_by("pk")
 
     serializer_class = SupplierSerializer
 
@@ -142,6 +143,13 @@ class ProductViewSet(viewsets.ModelViewSet):
     ]
 
 
+def _inventory_branch(params):
+    branch = params.get("branch")
+    if branch and (not branch.isdecimal() or len(branch) > 19 or int(branch) > 2**63 - 1):
+        raise ValidationError({"branch": "Invalid branch ID."})
+    return branch
+
+
 class PurchaseViewSet(
     mixins.CreateModelMixin,
     mixins.ListModelMixin,
@@ -159,6 +167,7 @@ class PurchaseViewSet(
             "branch",
             "created_by",
         )
+        .order_by("-purchase_date", "-pk")
     )
 
     serializer_class = PurchaseSerializer
@@ -175,20 +184,15 @@ class PurchaseViewSet(
 
         user = self.request.user
 
-        # ADMIN / superuser can access all branches
-        if (
-            user.is_superuser
-            or user.role == "ADMIN"
-        ):
-            return queryset
+        if not (user.is_superuser or user.role == "ADMIN"):
+            queryset = queryset.filter(branch__in=get_accessible_branches(user))
 
-        accessible_branches = (
-            get_accessible_branches(user)
-        )
+        if self.action == "list":
+            branch = _inventory_branch(self.request.query_params)
+            if branch:
+                queryset = queryset.filter(branch_id=branch)
+        return queryset
 
-        return queryset.filter(
-            branch__in=accessible_branches
-        )
     @extend_schema(
     parameters=[
         OpenApiParameter(
@@ -338,7 +342,7 @@ class StockUsageViewSet(
             "branch",
             "created_by",
         )
-        .all()
+        .order_by("-usage_date", "-pk")
     )
 
     pagination_class = StandardPagination
@@ -355,20 +359,14 @@ class StockUsageViewSet(
 
         user = self.request.user
 
-        # ADMIN / superuser can access all branches
-        if (
-            user.is_superuser
-            or user.role == "ADMIN"
-        ):
-            return queryset
+        if not (user.is_superuser or user.role == "ADMIN"):
+            queryset = queryset.filter(branch__in=get_accessible_branches(user))
 
-        accessible_branches = (
-            get_accessible_branches(user)
-        )
-
-        return queryset.filter(
-            branch__in=accessible_branches
-        )
+        if self.action == "list":
+            branch = _inventory_branch(self.request.query_params)
+            if branch:
+                queryset = queryset.filter(branch_id=branch)
+        return queryset
 
     @extend_schema(
         parameters=[
@@ -501,18 +499,14 @@ class StockAdjustmentViewSet(
 
         user = self.request.user
 
-        # ADMIN / superuser can access all branches
-        if (
-            user.is_superuser
-            or user.role == "ADMIN"
-        ):
-            return queryset
+        if not (user.is_superuser or user.role == "ADMIN"):
+            queryset = queryset.filter(branch__in=get_accessible_branches(user))
 
-        accessible_branches = get_accessible_branches(user)
-
-        return queryset.filter(
-            branch__in=accessible_branches
-        )
+        if self.action == "list":
+            branch = _inventory_branch(self.request.query_params)
+            if branch:
+                queryset = queryset.filter(branch_id=branch)
+        return queryset
 
     @extend_schema(
         parameters=[
@@ -633,63 +627,16 @@ class LiveStockView(APIView):
 
     def get(self, request):
 
-        params = request.query_params.copy()
-
+        params = request.query_params.dict()
         user = request.user
-
-        # ----------------------------------------------------
-        # Branch access protection
-        # ----------------------------------------------------
-
-        requested_branch = params.get("branch")
-
-        if not (
-            user.is_superuser
-            or user.role == "ADMIN"
-        ):
-
-            accessible_branches = (
-                get_accessible_branches(user)
-            )
-
-            if requested_branch:
-
-                if not accessible_branches.filter(
-                    id=requested_branch
-                ).exists():
-
-                    return Response(
-                        {
-                            "detail": (
-                                "You do not have access "
-                                "to this branch."
-                            )
-                        },
-                        status=403,
-                    )
-
+        branch = _inventory_branch(params)
+        if not (user.is_superuser or user.role == "ADMIN"):
+            branches = get_accessible_branches(user)
+            if branch:
+                if not branches.filter(pk=branch).exists():
+                    return Response({"detail": "You do not have access to this branch."}, status=403)
             else:
-
-                # Non-admin users should not receive
-                # stock across inaccessible branches.
-                #
-                # Use the first/current accessible branch
-                # only when no branch was specified.
-                branch_ids = list(
-                    accessible_branches.values_list(
-                        "id",
-                        flat=True,
-                    )
-                )
-
-                if not branch_ids:
-                    return Response([])
-
-                # get_live_stock currently accepts one
-                # branch, so for non-admin use the user's
-                # accessible branch when only one exists.
-                if len(branch_ids) == 1:
-                    params["branch"] = branch_ids[0]
+                params["branch"] = list(branches.values_list("pk", flat=True))
 
         stock_data = get_live_stock(params)
 
@@ -710,7 +657,7 @@ class LowStockView(APIView):
         params = request.query_params.copy()
         user = request.user
 
-        requested_branch = params.get("branch")
+        requested_branch = _inventory_branch(params)
 
         # Get branches this user is allowed to access.
         accessible_branches = get_accessible_branches(user)
@@ -779,55 +726,16 @@ class StockLedgerView(APIView):
 
     def get(self, request):
 
-        params = request.query_params.copy()
-
+        params = request.query_params.dict()
         user = request.user
-
-        requested_branch = params.get(
-            "branch"
-        )
-
-        # ----------------------------------------------------
-        # Branch access protection
-        # ----------------------------------------------------
-
-        if not (
-            user.is_superuser
-            or user.role == "ADMIN"
-        ):
-
-            accessible_branches = (
-                get_accessible_branches(user)
-            )
-
-            if requested_branch:
-
-                if not accessible_branches.filter(
-                    id=requested_branch
-                ).exists():
-
-                    return Response(
-                        {
-                            "detail": (
-                                "You do not have access "
-                                "to this branch."
-                            )
-                        },
-                        status=403,
-                    )
-
+        branch = _inventory_branch(params)
+        if not (user.is_superuser or user.role == "ADMIN"):
+            branches = get_accessible_branches(user)
+            if branch:
+                if not branches.filter(pk=branch).exists():
+                    return Response({"detail": "You do not have access to this branch."}, status=403)
             else:
-
-                # Restrict ledger to accessible branches.
-                params.setlist(
-                    "branch",
-                    list(
-                        accessible_branches.values_list(
-                            "id",
-                            flat=True,
-                        )
-                    ),
-                )
+                params["branch"] = list(branches.values_list("pk", flat=True))
 
         ledger = get_stock_ledger(
             params

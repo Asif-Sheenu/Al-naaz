@@ -4,6 +4,10 @@ from organization.services.access_service import (
     get_accessible_branches,
 )
 
+class DisbursementSerializer(serializers.Serializer):
+    payment_account = serializers.IntegerField(min_value=1, max_value=2**63 - 1)
+
+
 class AdvanceSerializer(serializers.ModelSerializer):
 
     branch_name = serializers.CharField(source="employee.branch.name",read_only =True)
@@ -23,6 +27,15 @@ class AdvanceSerializer(serializers.ModelSerializer):
         read_only=True
     )
 
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        user = getattr(self.context.get("request"), "user", None)
+        if not (user and user.is_authenticated and (user.is_superuser or user.role in ("ADMIN", "MANAGER"))):
+            for field in ("disbursed_at", "disbursed_by", "payment_account",
+                          "disbursement_transaction", "recovery_salary"):
+                data[field] = None
+        return data
+
     class Meta:
         model = Advance
 
@@ -41,6 +54,12 @@ class AdvanceSerializer(serializers.ModelSerializer):
             "approved_by",
             "approved_by_name",
             "approved_at",
+            "disbursement_status",
+            "disbursed_at",
+            "disbursed_by",
+            "payment_account",
+            "disbursement_transaction",
+            "recovery_salary",
             "created_at",
         ]
 
@@ -53,6 +72,12 @@ class AdvanceSerializer(serializers.ModelSerializer):
             "approved_by",
             "approved_by_name",
             "approved_at",
+            "disbursement_status",
+            "disbursed_at",
+            "disbursed_by",
+            "payment_account",
+            "disbursement_transaction",
+            "recovery_salary",
             "created_at",
         ]
 
@@ -83,3 +108,8 @@ class AdvanceSerializer(serializers.ModelSerializer):
             )
 
         return employee
+
+
+class DisbursementResponseSerializer(serializers.Serializer):
+    message = serializers.CharField()
+    advance = AdvanceSerializer()

@@ -14,6 +14,15 @@ class SalarySerializer(serializers.ModelSerializer):
         fields = "__all__"
 
 
+class SalaryPaymentSerializer(serializers.Serializer):
+    payment_account = serializers.IntegerField(min_value=1, max_value=2**63 - 1, required=False)
+
+
+class SalaryPaymentResponseSerializer(serializers.Serializer):
+    message = serializers.CharField()
+    salary = SalarySerializer()
+
+
 class SalaryGenerateSerializer(serializers.Serializer):
 
     employee = serializers.IntegerField(
@@ -26,7 +35,7 @@ class SalaryGenerateSerializer(serializers.Serializer):
     )
 
     year = serializers.IntegerField(
-        min_value=2000
+        min_value=2000, max_value=9999
     )
 
 
@@ -82,7 +91,7 @@ class SalaryGenerateAllSerializer(serializers.Serializer):
     )
 
     year = serializers.IntegerField(
-        min_value=2000
+        min_value=2000, max_value=9999
     )
 
 

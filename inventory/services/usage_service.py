@@ -3,6 +3,7 @@ from decimal import Decimal
 from rest_framework.exceptions import ValidationError
 from django.db import IntegrityError, transaction
 
+from .stock_service import notify_stock_transition
 from ..models import (
     StockUsage,
     StockBalance,
@@ -42,6 +43,8 @@ def _get_or_create_locked_balance(branch, product):
         except IntegrityError:
             # Another concurrent transaction created the row.
             pass
+
+        return StockBalance.objects.select_for_update().get(branch=branch, product=product)
 
 def _validate_movement_date(branch, product, movement_date):
     """
@@ -172,5 +175,7 @@ def process_usage(usage):
         remarks=f"Usage #{usage.id}",
         created_by=usage.created_by,
     )
+
+    notify_stock_transition(usage.branch, usage.product, balance_before, balance_after)
 
     return usage

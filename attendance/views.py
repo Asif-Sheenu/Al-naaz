@@ -1,3 +1,7 @@
+from django.db import transaction
+from django.db.models import Q
+from rest_framework.exceptions import ValidationError
+from common.validators.hr_queries import validate_hr_query
 from rest_framework import viewsets
 
 from organization.services.access_service import (
@@ -10,14 +14,12 @@ from notifications.services.notification_service import (
 )
 from datetime import date as python_date
 from drf_spectacular.utils import (
-    extend_schema,
+    extend_schema, extend_schema_view,
     OpenApiParameter,
     OpenApiTypes,
 )
 from organization.models import Branch
-from .services.attendance_service import (
-    save_bulk_attendance,
-    )
+from .services.attendance_service import check_open_period
 from rest_framework.decorators import action
 from rest_framework.response import Response
 from rest_framework import status
@@ -30,12 +32,62 @@ from .services.attendance_service import (
 )
 
 logger = logging.getLogger(__name__)
+@extend_schema_view(list=extend_schema(parameters=[
+    OpenApiParameter("branch", int),
+    OpenApiParameter("start_date", OpenApiTypes.DATE),
+    OpenApiParameter("end_date", OpenApiTypes.DATE),
+]))
 class AttendanceViewSet(viewsets.ModelViewSet):
 
     serializer_class = AttendanceSerializer
     permission_classes = [CanManageAttendance]
 
+    def _lock_attendance(self, instance=None, data=None):
+        data = data or {}
+        employee = data.get("employee") or instance.employee
+        day = data.get("date") or instance.date
+        ids = {employee.pk}
+        if instance:
+            ids.add(instance.employee_id)
+        locked = {
+            e.pk: e for e in Employee.objects.select_for_update().filter(pk__in=ids).order_by("pk")
+        }
+        if instance:
+            current = Attendance.objects.select_for_update().filter(pk=instance.pk).first()
+            if not current or (current.employee_id, current.date) != (instance.employee_id, instance.date):
+                raise ValidationError({"detail": "Attendance changed. Reload and retry."})
+            check_open_period([current.employee_id], current.date)
+        if data:
+            check_open_period([employee.pk], day)
+            duplicates = Attendance.objects.filter(employee=employee, date=day)
+            if instance:
+                duplicates = duplicates.exclude(pk=instance.pk)
+            if duplicates.exists():
+                raise ValidationError({"detail": "Attendance already exists for this date."})
+        for item in locked.values():
+            self.get_serializer().validate_employee(item)
+
+    @transaction.atomic
+    def perform_create(self, serializer):
+        self._lock_attendance(data=serializer.validated_data)
+        serializer.save()
+
+    @transaction.atomic
+    def perform_update(self, serializer):
+        self._lock_attendance(serializer.instance, serializer.validated_data)
+        serializer.instance.refresh_from_db()
+        serializer.save()
+
+    @transaction.atomic
+    def perform_destroy(self, instance):
+        self._lock_attendance(instance)
+        instance.delete()
+
     def get_queryset(self):
+        validate_hr_query(
+            self.request.query_params, "employee", "month", "year", "date", "start_date", "end_date",
+            statuses=Attendance.Status.values
+        )
 
         user = self.request.user
 
@@ -72,6 +124,13 @@ class AttendanceViewSet(viewsets.ModelViewSet):
         # -----------------------------
         # Filters
         # -----------------------------
+
+        if self.action == "list" and "branch" in self.request.query_params:
+            branch = self.request.query_params["branch"]
+            validate_hr_query(self.request.query_params, "branch")
+            if not branch.isdecimal():
+                raise ValidationError({"branch": "Invalid filter value."})
+            queryset = queryset.filter(employee__branch_id=branch)
 
         employee = self.request.query_params.get(
             "employee"
@@ -134,13 +193,11 @@ class AttendanceViewSet(viewsets.ModelViewSet):
                 date__year=year
             )
 
-        if start_date and end_date:
-            queryset = queryset.filter(
-                date__range=[
-                    start_date,
-                    end_date,
-                ]
-            )
+        if self.action == "list" or (start_date and end_date):
+            if start_date:
+                queryset = queryset.filter(date__gte=start_date)
+            if end_date:
+                queryset = queryset.filter(date__lte=end_date)
 
         if designation:
             queryset = queryset.filter(
@@ -180,6 +237,7 @@ class AttendanceViewSet(viewsets.ModelViewSet):
         url_path="daily",
     )
     def daily(self, request):
+        validate_hr_query(request.query_params, "branch")
 
         branch_id = request.query_params.get(
             "branch"
@@ -499,6 +557,7 @@ class AttendanceViewSet(viewsets.ModelViewSet):
         url_path="summary",
     )
     def summary(self, request):
+        validate_hr_query(request.query_params, "branch", "year")
 
         branch_id = request.query_params.get("branch")
         month = request.query_params.get("month")
@@ -549,16 +608,9 @@ class AttendanceViewSet(viewsets.ModelViewSet):
                     status=status.HTTP_403_FORBIDDEN,
                 )
 
-        # Get employees in branch
-        employees = Employee.objects.filter(
-            branch_id=branch_id,
-            is_active=True,
-        ).order_by("name")
-
         # Get attendance records for the month
         attendance_records = Attendance.objects.filter(
             employee__branch_id=branch_id,
-            employee__is_active=True,
             date__year=year,
             date__month=month,
         )
@@ -571,6 +623,12 @@ class AttendanceViewSet(viewsets.ModelViewSet):
                 record.employee_id,
                 []
             ).append(record)
+
+        # Keep the active roster and any former employees marked in this month.
+        employees = Employee.objects.filter(
+            Q(is_active=True) | Q(pk__in=attendance_by_employee.keys()),
+            branch_id=branch_id,
+        ).order_by("name")
 
         results = []
 
@@ -650,6 +708,7 @@ class AttendanceViewSet(viewsets.ModelViewSet):
         url_path=r"employee-summary/(?P<employee_id>\d+)",
     )
     def employee_summary(self, request, employee_id=None):
+        validate_hr_query(request.query_params, "year")
 
         month = request.query_params.get("month")
         year = request.query_params.get("year")
@@ -699,8 +758,10 @@ class AttendanceViewSet(viewsets.ModelViewSet):
                 Employee.objects
                 .select_related("branch")
                 .get(
+                    Q(is_active=True) | Q(pk__in=Attendance.objects.filter(
+                        employee_id=employee_id, date__year=year, date__month=month,
+                    ).values("employee_id")),
                     id=employee_id,
-                    is_active=True,
                 )
             )
 
@@ -849,6 +910,7 @@ class AttendanceViewSet(viewsets.ModelViewSet):
         url_path="leaves",
     )
     def leaves(self, request):
+        validate_hr_query(request.query_params, "branch")
         queryset = self.get_queryset().filter(
             status=Attendance.Status.LEAVE,
         )

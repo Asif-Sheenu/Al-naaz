@@ -1,8 +1,18 @@
 from django.db import transaction
 
 from employees.models import Employee
+from rest_framework.exceptions import ValidationError
+from salary.models import Salary
 
 from ..models import Attendance
+
+
+def check_open_period(employee_ids, day):
+    # Call only after locking the employees, as in payroll generation.
+    if Salary.objects.filter(
+        employee_id__in=employee_ids, month=day.month, year=day.year,
+    ).exists():
+        raise ValidationError({"detail": "Attendance is locked for a generated payroll period."})
 
 
 @transaction.atomic
@@ -26,7 +36,7 @@ def save_bulk_attendance(
     # Get only active employees belonging
     # to the requested branch.
     employees = (
-        Employee.objects
+        Employee.objects.select_for_update().order_by("pk")
         .filter(
             id__in=employee_ids,
             branch_id=branch_id,
@@ -52,6 +62,8 @@ def save_bulk_attendance(
             "One or more employees do not belong "
             "to this branch or are inactive."
         )
+
+    check_open_period(employee_ids, attendance_date)
 
     # Get existing attendance records for
     # this branch/date.

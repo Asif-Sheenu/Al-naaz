@@ -1,10 +1,15 @@
 import logging
 
+from django.db import transaction
+from django.db.models.deletion import ProtectedError
+from rest_framework.exceptions import ValidationError
+
+from common.validators.hr_queries import validate_hr_query
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
 from rest_framework.parsers import MultiPartParser, FormParser
 from rest_framework.response import Response
-from drf_spectacular.utils import extend_schema, OpenApiTypes
+from drf_spectacular.utils import extend_schema, extend_schema_view, OpenApiParameter, OpenApiTypes
 
 from organization.services.access_service import get_accessible_branches
 from notifications.services.notification_service import notify_admins_and_managers
@@ -50,11 +55,17 @@ def send_employee_notification(
         )
 
 
+@extend_schema_view(list=extend_schema(parameters=[
+    OpenApiParameter("is_active", bool),
+]))
 class EmployeeViewSet(viewsets.ModelViewSet):
     serializer_class = EmployeeSerializer
     permission_classes = [CanManageEmployees]
 
     def get_queryset(self):
+        validate_hr_query(
+            self.request.query_params, "branch", "department", "is_active"
+        )
         user = self.request.user
 
         queryset = (
@@ -84,7 +95,7 @@ class EmployeeViewSet(viewsets.ModelViewSet):
             queryset = queryset.filter(designation__iexact=designation)
 
         is_active = self.request.query_params.get("is_active")
-        if is_active is not None:
+        if is_active:
             is_active = is_active.lower() == "true"
             queryset = queryset.filter(is_active=is_active)
 
@@ -102,7 +113,11 @@ class EmployeeViewSet(viewsets.ModelViewSet):
         )
 
     def perform_update(self, serializer):
-        employee = serializer.save()
+        with transaction.atomic():
+            # Never overwrite a concurrent salary revision with a stale profile.
+            serializer.instance = Employee.objects.select_for_update().get(pk=serializer.instance.pk)
+            self.check_object_permissions(self.request, serializer.instance)
+            employee = serializer.save()
         send_employee_notification(
             employee=employee,
             title="Employee Details Updated",
@@ -117,7 +132,10 @@ class EmployeeViewSet(viewsets.ModelViewSet):
         branch = instance.branch
         employee_id = instance.pk
 
-        instance.delete()
+        try:
+            instance.delete()
+        except ProtectedError:
+            raise ValidationError({"detail": "Employee has historical records. Deactivate instead."})
 
         try:
             notify_admins_and_managers(

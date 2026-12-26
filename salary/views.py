@@ -1,3 +1,5 @@
+from rest_framework.exceptions import ValidationError
+from common.validators.hr_queries import validate_hr_query
 from rest_framework import viewsets
 from .services import (
     generate_salary,
@@ -6,13 +8,14 @@ from .services import (
     get_payroll_dashboard)
 from employees.models import Employee
 from .models import Salary
+from .serializers import SalaryPaymentSerializer, SalaryPaymentResponseSerializer
 from .serializers import SalarySerializer,SalaryGenerateSerializer ,PayrollDashboardSerializer ,SalaryGenerateAllResponseSerializer,SalaryGenerateAllSerializer
 from rest_framework.decorators import action
 from rest_framework.response import Response
 from rest_framework import status
 from .permissions import CanManageSalary
 from django.utils import timezone
-from drf_spectacular.utils import extend_schema
+from drf_spectacular.utils import extend_schema, extend_schema_view, OpenApiParameter
 from advance.models import Advance
 from django.db.models import Sum
 from django.http import FileResponse
@@ -22,11 +25,15 @@ import logging
 
 from notifications.services.notification_service import (
     notify_admins_and_managers,
+    notify_admins_on_commit,
 )
 
 logger = logging.getLogger(__name__)
 
 
+@extend_schema_view(list=extend_schema(parameters=[
+    OpenApiParameter("branch", int),
+]))
 class SalaryViewSet(viewsets.ReadOnlyModelViewSet):
 
     serializer_class = SalarySerializer
@@ -57,6 +64,9 @@ class SalaryViewSet(viewsets.ReadOnlyModelViewSet):
                 employee.pk,
             )
     def get_queryset(self):
+        validate_hr_query(
+            self.request.query_params, "employee", "month", "year", statuses=Salary.Status.values
+        )
 
         user = self.request.user
 
@@ -92,6 +102,13 @@ class SalaryViewSet(viewsets.ReadOnlyModelViewSet):
         # --------------------------------
         # Filters
         # --------------------------------
+
+        if self.action == "list" and "branch" in self.request.query_params:
+            branch = self.request.query_params["branch"]
+            validate_hr_query(self.request.query_params, "branch")
+            if not branch.isdecimal():
+                raise ValidationError({"branch": "Invalid filter value."})
+            queryset = queryset.filter(employee__branch_id=branch)
 
         employee = self.request.query_params.get(
             "employee"
@@ -249,8 +266,8 @@ class SalaryViewSet(viewsets.ReadOnlyModelViewSet):
 # 
        # Pay employee salary
     @extend_schema(
-        request=None,
-        responses=SalarySerializer,
+        request=SalaryPaymentSerializer,
+        responses=SalaryPaymentResponseSerializer,
     )
     @action(
         detail=True,
@@ -259,8 +276,10 @@ class SalaryViewSet(viewsets.ReadOnlyModelViewSet):
     def pay(self, request, pk=None):
         salary = self.get_object()
 
+        payment = SalaryPaymentSerializer(data=request.data)
+        payment.is_valid(raise_exception=True)
         try:
-            salary = mark_salary_as_paid(salary)
+            salary = mark_salary_as_paid(salary, user=request.user, **payment.validated_data)
 
         except ValueError as exc:
             return Response(
@@ -325,9 +344,13 @@ class SalaryViewSet(viewsets.ReadOnlyModelViewSet):
         )
 
         # Notify only after bulk salary generation succeeds.
-        # Do not assume every employee belongs to the same branch.
         try:
+            # The completion notice covers both generated and skipped employees.
+            employee_ids = [row["employee_id"] for row in result["generated"] + result["skipped"]]
+            branch_ids = list(Employee.objects.filter(pk__in=employee_ids)
+                              .order_by().values_list("branch_id", flat=True).distinct())
             notify_admins_and_managers(
+                branch=branch_ids,
                 notification_type="INFO",
                 title="Bulk Salary Generation Completed",
                 message=(
@@ -352,7 +375,8 @@ class SalaryViewSet(viewsets.ReadOnlyModelViewSet):
 # admin salary dashboardd =-----------------------------------------
 # 
     @extend_schema(
-    responses=PayrollDashboardSerializer,
+        parameters=[OpenApiParameter("month", int), OpenApiParameter("year", int)],
+        responses=PayrollDashboardSerializer,
     )
     @action(
         detail=False,
@@ -360,12 +384,17 @@ class SalaryViewSet(viewsets.ReadOnlyModelViewSet):
     )
     def dashboard(self, request):
 
-        today = timezone.now()
+        today = timezone.localdate()
+        params = request.query_params
+        validate_hr_query(params, "month", "year")
+        for key in ("month", "year"):
+            if key in params and not params[key].isdecimal():
+                raise ValidationError({key: "Invalid filter value."})
 
         result = get_payroll_dashboard(
             user=request.user,
-            month=today.month,
-            year=today.year,
+            month=int(params.get("month", today.month)),
+            year=int(params.get("year", today.year)),
         )
 
         serializer = PayrollDashboardSerializer(result)
@@ -390,9 +419,20 @@ class SalaryViewSet(viewsets.ReadOnlyModelViewSet):
             f"{salary.month}_{salary.year}.pdf"
         )
 
-        return FileResponse(
+        response = FileResponse(
             pdf_buffer,
             as_attachment=True,
             filename=filename,
             content_type="application/pdf",
         )
+        if request.method == "GET":
+            notify_admins_on_commit(
+                notification_type="INFO", title="Payslip Downloaded", module="SALARY",
+                object_id=salary.pk,
+                message=(
+                    f"The {salary.month:02d}/{salary.year} payslip for employee {salary.employee.name} "
+                    f"at {salary.employee.branch.name} branch was requested for download "
+                    f"by {request.user.username}."
+                ),
+            )
+        return response

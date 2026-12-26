@@ -1,9 +1,12 @@
 from rest_framework import status, viewsets,serializers,mixins
 from rest_framework.permissions import IsAuthenticated
+from users.permissions import IsAdmin
 from rest_framework.response import Response
 from rest_framework.views import APIView
 from datetime import date
+from django.shortcuts import get_object_or_404
 from .permissions import (
+    visible_transactions,
     CanManageFinancialAccounts,
     CanTransferMoney,
     CanSettleReceivable,
@@ -14,7 +17,7 @@ CanCreateExpense,
     CanApproveExpenseAdjustment,
     CanViewFinance,
 )
-from rest_framework.exceptions import ValidationError
+from rest_framework.exceptions import PermissionDenied, ValidationError
 from expenses.services.expense_adjustment_service import (
     request_expense_adjustment,
     approve_expense_adjustment,
@@ -51,7 +54,7 @@ from .services.transfer_service import transfer_money
 from .services.financial_account_service import (
     create_financial_account,
 )
-from drf_spectacular.utils import extend_schema, OpenApiParameter,OpenApiResponse,OpenApiTypes
+from drf_spectacular.utils import extend_schema, extend_schema_view, OpenApiParameter,OpenApiResponse,OpenApiTypes
 from calendar import monthrange
 from .pagination import StandardPagination
 from .serializers import (
@@ -204,7 +207,7 @@ class FinancialAccountViewSet(viewsets.ModelViewSet):
         )
 
         serializer = FinancialTransactionSerializer(
-            transactions,
+            visible_transactions(transactions, request.user),
             many=True,
         )
 
@@ -235,7 +238,7 @@ class ExpenseViewSet(viewsets.ModelViewSet):
     queryset = Expense.objects.select_related(
         "category",
         "created_by",
-    )
+    ).order_by("-expense_date", "-pk")
 
     serializer_class = ExpenseSerializer
 
@@ -244,6 +247,22 @@ class ExpenseViewSet(viewsets.ModelViewSet):
     ]
 
     pagination_class = StandardPagination
+
+    def get_queryset(self):
+        queryset = super().get_queryset()
+        user = self.request.user
+        if user.is_superuser or user.role == "ADMIN":
+            return queryset
+        return queryset.filter(branch__in=get_accessible_branches(user))
+
+    def perform_destroy(self, instance):
+        # Payments reference expenses by text, so database FK protection does not apply.
+        if FinancialTransaction.objects.filter(
+            transaction_type=FinancialTransaction.TransactionType.EXPENSE,
+            reference=f"EXPENSE-{instance.pk}",
+        ).exists():
+            raise ValidationError({"detail": "Cannot delete an expense with a recorded payment."})
+        super().perform_destroy(instance)
 
     def perform_create(self, serializer):
 
@@ -282,46 +301,52 @@ class ExpenseViewSet(viewsets.ModelViewSet):
         )
 
 
+    @transaction.atomic
     def perform_update(self, serializer):
+        user = self.request.user
+        if not CanApproveExpenseAdjustment().has_permission(self.request, self):
+            raise PermissionDenied("Submit an expense adjustment request for approval.")
 
-        expense = self.get_object()
+        expense = get_object_or_404(
+            self.get_queryset().select_for_update(of=("self",)), pk=serializer.instance.pk
+        )
+        data = serializer.validated_data
+        if data.get("branch", expense.branch) != expense.branch:
+            raise ValidationError({"branch": "Cannot move an expense between branches."})
+        if all(getattr(expense, key) == value for key, value in data.items()):
+            serializer.instance = expense
+            return
 
-        # Capture old values BEFORE update
         old_data = {
             "category": expense.category.name,
+            "payment_account": expense.payment_account_id,
             "amount": str(expense.amount),
             "expense_date": str(expense.expense_date),
             "description": expense.description,
         }
 
-        validated_data = serializer.validated_data
+        try:
+            adjustment = request_expense_adjustment(
+                expense=expense,
+                new_amount=data.get("amount", expense.amount),
+                new_payment_account=data.get("payment_account", expense.payment_account),
+                new_expense_date=data.get("expense_date", expense.expense_date),
+                new_category=data.get("category", expense.category),
+                new_description=data.get("description", expense.description),
+                reason="Direct expense update by authorized approver",
+                requested_by=user,
+            )
+            approve_expense_adjustment(adjustment=adjustment, approved_by=user)
+        except ValueError as exc:
+            raise ValidationError({"detail": str(exc)}) from exc
 
-        updated_expense, adjustment = update_expense(
-            expense=expense,
-            category=validated_data.get(
-                "category",
-                expense.category
-            ),
-            amount=validated_data.get(
-                "amount",
-                expense.amount
-            ),
-            expense_date=validated_data.get(
-                "expense_date",
-                expense.expense_date
-            ),
-            updated_by=self.request.user,
-            description=validated_data.get(
-                "description",
-                expense.description
-            ),
-        )
-
-        serializer.instance = updated_expense
+        expense.refresh_from_db()
+        updated_expense = serializer.instance = expense
 
         # Capture new values AFTER update
         new_data = {
             "category": updated_expense.category.name,
+            "payment_account": updated_expense.payment_account_id,
             "amount": str(updated_expense.amount),
             "expense_date": str(updated_expense.expense_date),
             "description": updated_expense.description,
@@ -339,9 +364,7 @@ class ExpenseViewSet(viewsets.ModelViewSet):
 
 class ExpenseReportView(APIView):
 
-    permission_classes = [
-        IsAuthenticated
-    ]
+    permission_classes = [IsAdmin]
 
     def get(self, request):
 
@@ -428,7 +451,7 @@ class ExpenseReportView(APIView):
 )
 class DailyExpenseReportView(APIView):
 
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAdmin]
 
     def get(self, request):
 
@@ -481,7 +504,7 @@ class DailyExpenseReportView(APIView):
 )
 class MonthlyExpenseReportView(APIView):
 
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAdmin]
 
     def get(self, request):
 
@@ -564,7 +587,7 @@ class MonthlyExpenseReportView(APIView):
 )
 class YearlyExpenseReportView(APIView):
 
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAdmin]
 
     def get(self, request):
 
@@ -775,7 +798,7 @@ class FinancialTransactionViewSet(viewsets.ReadOnlyModelViewSet):
                 direction=direction
             )
 
-        return queryset
+        return visible_transactions(queryset, user)
 
 
 
@@ -920,6 +943,9 @@ class DailySalesViewSet(viewsets.ModelViewSet):
 
 
 
+@extend_schema_view(list=extend_schema(parameters=[
+    OpenApiParameter("status", str),
+]))
 class ReceivableViewSet(viewsets.ReadOnlyModelViewSet):
     serializer_class = ReceivableSerializer
     permission_classes = [CanViewFinance]
@@ -942,19 +968,8 @@ class ReceivableViewSet(viewsets.ReadOnlyModelViewSet):
             )
         )
 
-        # ADMIN / superuser → all branches
-        if user.is_superuser or user.role == "ADMIN":
-            return queryset
-
-        # Other users → only accessible branches
-        accessible_branch_ids = (
-            get_accessible_branches(user)
-            .values_list("id", flat=True)
-        )
-
-        queryset = queryset.filter(
-            branch_id__in=accessible_branch_ids
-        )
+        if not (user.is_superuser or user.role == "ADMIN"):
+            queryset = queryset.filter(branch__in=get_accessible_branches(user))
 
         # Optional status filter
         status_filter = self.request.query_params.get("status")
@@ -1368,6 +1383,16 @@ class SupplierPaymentViewSet(viewsets.ModelViewSet):
 
     serializer_class = SupplierPaymentSerializer
     pagination_class = StandardPagination
+    http_method_names = ["get", "post", "head", "options"]
+
+    def http_method_not_allowed(self, request, *args, **kwargs):
+        if request.method in ("PUT", "PATCH", "DELETE") and "pk" in kwargs:
+            self.get_object()
+            return Response(
+                {"detail": "Posted supplier payments cannot be directly modified or deleted."},
+                status=status.HTTP_405_METHOD_NOT_ALLOWED,
+            )
+        return super().http_method_not_allowed(request, *args, **kwargs)
 
     def get_permissions(self):
 
@@ -1639,6 +1664,7 @@ class FinanceDashboardView(APIView):
         dashboard = get_finance_dashboard(
             branches=branches,
             period=period,
+            user=request.user,
         )
 
         return Response(dashboard)    

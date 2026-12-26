@@ -164,9 +164,10 @@ def transfer_money(
 
     locked_accounts = (
         FinancialAccount.objects
-        .select_for_update()
+        .select_for_update(of=("self",), no_key=True)
         .select_related("branch")
         .filter(id__in=account_ids)
+        .order_by("pk")
     )
 
     locked_accounts = {

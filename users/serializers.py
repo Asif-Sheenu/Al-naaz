@@ -295,6 +295,20 @@ class ProfileSerializer(serializers.ModelSerializer):
 
 
 
+class AdminPasswordResetSerializer(serializers.Serializer):
+    new_password = serializers.CharField(write_only=True, min_length=8, trim_whitespace=False)
+
+    def validate_new_password(self, value):
+        if not isinstance(self.initial_data["new_password"], str) or not value.strip():
+            raise serializers.ValidationError("Enter a valid password.")
+        validate_password(value, user=self.instance)
+        return value
+
+
+class PasswordResetResponseSerializer(serializers.Serializer):
+    message = serializers.CharField()
+
+
 class ChangePasswordSerializer(serializers.Serializer):
     current_password = serializers.CharField(
         write_only=True,

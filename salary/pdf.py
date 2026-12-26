@@ -120,7 +120,9 @@ def generate_payslip_pdf(salary):
     salary_data = [
         ["Salary Details", "Amount"],
         ["Gross Salary", f"Rs. {salary.gross_salary}"],
+        ["Attendance Deduction", f"Rs. {salary.attendance_deduction}"],
         ["Advance Deduction", f"Rs. {salary.advance_deduction}"],
+        ["Other Deduction", f"Rs. {salary.other_deduction}"],
         ["Net Salary", f"Rs. {salary.net_salary}"],
     ]
 
